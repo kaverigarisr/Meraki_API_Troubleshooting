@@ -1,0 +1,24 @@
+import meraki
+import time
+
+API_KEY = "YOUR_API_KEY"
+
+# List of MR serial numbers
+MR_SERIALS = [
+    "Q2XX-AAAA-BBBB",
+    "Q2XX-CCCC-DDDD",
+    "Q2XX-EEEE-FFFF"
+]
+
+dashboard = meraki.DashboardAPI(
+    API_KEY,
+    suppress_logging=True
+)
+
+for serial in MR_SERIALS:
+    try:
+        dashboard.devices.rebootDevice(serial)
+        print(f"[SUCCESS] Reboot sent to {serial}")
+        time.sleep(2)  # REQUIRED: avoid Meraki rate limit
+    except meraki.APIError as e:
+        print(f"[FAILED] {serial} → {e}")
