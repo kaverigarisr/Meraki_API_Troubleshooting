@@ -1,0 +1,45 @@
+import requests
+
+API_KEY = "123456789"
+ORG_ID = "123456"
+
+BASE_URL = "https://api.meraki.com/api/v1"
+HEADERS = {
+    "X-Cisco-Meraki-API-Key": API_KEY,
+    "Content-Type": "application/json"
+}
+
+def get_networks(org_id):
+    url = f"{BASE_URL}/organizations/{org_id}/networks"
+    response = requests.get(url, headers=HEADERS)
+    response.raise_for_status()
+    return response.json()
+
+def get_devices(network_id):
+    url = f"{BASE_URL}/networks/{network_id}/devices"
+    response = requests.get(url, headers=HEADERS)
+    response.raise_for_status()
+    return response.json()
+
+def main():
+    networks = get_networks(ORG_ID)
+
+    for net in networks:
+        net_id = net["id"]
+        net_name = net["name"]
+
+        devices = get_devices(net_id)
+        mr_devs = [d for d in devices if d.get("model", "").startswith("MR")]
+
+        if mr_devs:
+            print(f"\nNetwork: {net_name} ({net_id})")
+            for dev in mr_devs:
+                name = dev.get("name", "Unnamed")
+                model = dev.get("model", "Unknown")
+                serial = dev.get("serial", "Unknown")
+                mac = dev.get("mac", "Unknown")
+
+                print(f"  {name} | {model} | {serial} | {mac}")
+
+if __name__ == "__main__":
+    main()
