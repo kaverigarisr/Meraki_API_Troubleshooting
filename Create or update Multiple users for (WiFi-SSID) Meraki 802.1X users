@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""
+Create or update SSID (WiFi-SSID) Meraki 802.1X users in bulk.
+
+Behaviour per user (by email within a network):
+- If user email does NOT exist:
+    -> Create Meraki Auth user, authorize on WiFi-SSID, email password.
+- If user email already EXISTS:
+    -> Generate new password, update existing user, email new password.
+
+User source options:
+- From code (STATIC_USERS list), OR
+- From CSV file (email,description columns).
+
+Configuration is at the top of this file.
+
+Usage:
+    python "Create meraki Network user for 802.1x wifi access.py"
+"""
+
+import sys
+import string
+import secrets
+import csv
+import meraki
+
+# --------------------------------------------------------------------
+# HARD-CODED CONFIG – EDIT THESE VALUES
+# --------------------------------------------------------------------
+
+API_KEY = "123456789abcdefg"
+ORG_ID = "1234567"
+DEFAULT_SSID_NAME = "WiFi-SSID"    # SSID to authorize user for
+
+# If you want to hard-code the network name, put it here.
+# If left empty (""), the script will ask you at runtime.
+NETWORK_NAME = ""  # e.g. "Shravan-Test-LAN"
+
+# Choose where users come from:
+#   True  -> read from CSV file
+#   False -> use STATIC_USERS list below
+USE_CSV = True
+
+# CSV file path (used only if USE_CSV == True)
+CSV_PATH = r"C:\Users\ShravanReddy.Kaveri\Desktop\meraki_SSID_users.csv"
+
+# Static users (used only if USE_CSV == False)
+# Each entry must have at least "email"; "description" is optional.
+STATIC_USERS = [
+    # Example:
+    # {"email": "user1@example.org", "description": "User One (SSID WiFi)"},
+    # {"email": "user2@example.org", "description": "User Two (SSID WiFi)"},
+]
+
+
+# --------------------------------------------------------------------
+# Helper functions
+# --------------------------------------------------------------------
+
+def generate_password(length: int = 12) -> str:
+    """Generate a random password similar to the Dashboard 'Generate' button."""
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+def get_network_id_from_name(dashboard, org_id: str, network_name: str) -> str:
+    """
+    Return the networkId for a given network name (case-insensitive).
+    Raises RuntimeError if not found or if multiple matches exist.
+    """
+    networks = dashboard.organizations.getOrganizationNetworks(org_id)
+
+    matches = [
+        n for n in networks
+        if n.get("name", "").lower() == network_name.lower()
+    ]
+
+    if len(matches) == 0:
+        raise RuntimeError(
+            f"No network found with name '{network_name}' in org {org_id}"
+        )
+    if len(matches) > 1:
+        raise RuntimeError(
+            f"Multiple networks found with name '{network_name}'. "
+            f"Network names must be unique for this script."
+        )
+
+    return matches[0]["id"]
+
+
+def get_ssid_number(dashboard, network_id: str, ssid_name: str) -> int:
+    """
+    Find the SSID number for a given SSID name in the specified network.
+    Raises RuntimeError if not found.
+    """
+    ssids = dashboard.wireless.getNetworkWirelessSsids(network_id)
+    for ssid in ssids:
+        if ssid.get("name", "").lower() == ssid_name.lower():
+            return ssid["number"]
+    raise RuntimeError(
+        f"SSID '{ssid_name}' not found in network {network_id}"
+    )
+
+
+def find_meraki_auth_user_by_email(dashboard, network_id: str, email: str):
+    """
+    Return the existing Meraki Auth user object for this email in the network,
+    or None if not found.
+
+    NOTE: Meraki SDK does NOT support 'email=' filter here,
+    so we fetch all users and filter client-side.
+    """
+    users = dashboard.networks.getNetworkMerakiAuthUsers(network_id)
+
+    email_l = email.lower()
+    matches = [
+        u for u in users
+        if u.get("email", "").lower() == email_l
+    ]
+
+    if not matches:
+        return None
+
+    # If multiple somehow exist with same email, take the first.
+    return matches[0]
+
+
+def create_meraki_auth_user(
+    dashboard,
+    network_id: str,
+    ssid_number: int,
+    email: str,
+    description: str,
+    send_password_email: bool = True,
+) -> str:
+    """
+    Create a Meraki Auth 802.1X user for the given SSID number.
+    Returns the generated password.
+    """
+    password = generate_password(12)
+
+    authorizations = [
+        {
+            "ssidNumber": ssid_number,
+            # No expiresAt -> Does not expire
+        }
+    ]
+
+    dashboard.networks.createNetworkMerakiAuthUser(
+        network_id,
+        email=email,
+        authorizations=authorizations,
+        name=description,
+        password=password,
+        accountType="802.1X",
+        emailPasswordToUser=send_password_email,
+        isAdmin=False,
+    )
+
+    print("\n[CREATED] Meraki SSID user")
+    print("--------------------------------------------------")
+    print(f"  Email       : {email}")
+    print(f"  Description : {description}")
+    print(f"  Password    : {password}")
+    print(f"  Network ID  : {network_id}")
+    print(f"  SSID Number : {ssid_number}")
+    print("--------------------------------------------------")
+
+    return password
+
+
+def reset_existing_user_password(
+    dashboard,
+    network_id: str,
+    user: dict,
+    send_password_email: bool = True,
+) -> str:
+    """
+    Reset password for an existing Meraki Auth user and email it.
+    Returns the new password.
+    """
+    password = generate_password(12)
+    user_id = user.get("id")
+
+    if not user_id:
+        raise RuntimeError("Existing Meraki auth user has no 'id' field.")
+
+    dashboard.networks.updateNetworkMerakiAuthUser(
+        network_id,
+        user_id,
+        password=password,
+        emailPasswordToUser=send_password_email,
+        # Not touching authorizations here; only password reset.
+    )
+
+    print("\n[UPDATED] Existing Meraki SSID user – password reset")
+    print("--------------------------------------------------")
+    print(f"  Email       : {user.get('email')}")
+    print(f"  Name/Desc   : {user.get('name')}")
+    print(f"  New Password: {password}")
+    print(f"  Network ID  : {network_id}")
+    print("--------------------------------------------------")
+
+    return password
+
+
+def load_users_from_csv(csv_path: str):
+    """
+    Load users from CSV. Expects at least an 'email' column.
+    Optional columns: 'description' or 'name'.
+    """
+    users = []
+    try:
+        with open(csv_path, newline="", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                email = (row.get("email") or "").strip()
+                if not email:
+                    continue
+
+                # Prefer 'description', fallback to 'name', fallback to email.
+                desc = (row.get("description") or row.get("name") or "").strip()
+                if not desc:
+                    desc = email
+
+                users.append({"email": email, "description": desc})
+    except FileNotFoundError:
+        raise RuntimeError(f"CSV file not found: {csv_path}")
+    except Exception as e:
+        raise RuntimeError(f"Error reading CSV '{csv_path}': {e}")
+
+    if not users:
+        raise RuntimeError(f"No valid users found in CSV: {csv_path}")
+
+    return users
+
+
+def load_users():
+    """
+    Return a list of dicts: [{"email": ..., "description": ...}, ...]
+    based on USE_CSV / STATIC_USERS config.
+    """
+    if USE_CSV:
+        print(f"Loading users from CSV: {CSV_PATH}")
+        return load_users_from_csv(CSV_PATH)
+
+    # From static list
+    if not STATIC_USERS:
+        raise RuntimeError("STATIC_USERS is empty and USE_CSV is False. Nothing to do.")
+
+    cleaned = []
+    for u in STATIC_USERS:
+        email = (u.get("email") or "").strip()
+        if not email:
+            continue
+        desc = (u.get("description") or "").strip()
+        if not desc:
+            desc = email
+        cleaned.append({"email": email, "description": desc})
+
+    if not cleaned:
+        raise RuntimeError("No valid users in STATIC_USERS.")
+    return cleaned
+
+
+# --------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------
+
+def main() -> None:
+    if not API_KEY or API_KEY == "PUT_YOUR_MERAKI_API_KEY_HERE":
+        print("ERROR: API_KEY is not set. Edit the script and set API_KEY.", file=sys.stderr)
+        sys.exit(1)
+
+    if not ORG_ID or ORG_ID == "123456":
+        print("WARNING: ORG_ID is still the placeholder '123456'. Edit the script and set ORG_ID.\n")
+
+    dashboard = meraki.DashboardAPI(
+        API_KEY,
+        print_console=False,
+        suppress_logging=True,
+    )
+
+    print("Bulk Create / Reset Meraki 802.1X SSID WiFi Users (WiFi-SSID)")
+    print("----------------------------------------------------------------")
+
+    # Network name: use hardcoded if present, else ask.
+    if NETWORK_NAME:
+        network_name = NETWORK_NAME
+        print(f"Using hardcoded network name: {network_name}")
+    else:
+        network_name = input("Enter Meraki network name (exact as in Dashboard): ").strip()
+        if not network_name:
+            print("ERROR: Network name cannot be empty.", file=sys.stderr)
+            sys.exit(1)
+
+    ssid_name = DEFAULT_SSID_NAME
+
+    try:
+        # 1. Resolve networkId from network name
+        network_id = get_network_id_from_name(
+            dashboard,
+            org_id=ORG_ID,
+            network_name=network_name,
+        )
+
+        # 2. Get SSID number for WiFi-SSID
+        ssid_number = get_ssid_number(
+            dashboard,
+            network_id=network_id,
+            ssid_name=ssid_name,
+        )
+
+        # 3. Load users from CSV or static list
+        users = load_users()
+
+    except Exception as exc:
+        print(f"\nERROR during setup: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"\nNetwork: {network_name} (ID: {network_id})")
+    print(f"SSID   : {ssid_name} (number: {ssid_number})")
+    print(f"Users  : {len(users)} to process\n")
+
+    processed = 0
+
+    for u in users:
+        email = u["email"]
+        description = u["description"]
+        try:
+            existing_user = find_meraki_auth_user_by_email(
+                dashboard,
+                network_id=network_id,
+                email=email,
+            )
+
+            if existing_user:
+                reset_existing_user_password(
+                    dashboard=dashboard,
+                    network_id=network_id,
+                    user=existing_user,
+                    send_password_email=True,
+                )
+            else:
+                create_meraki_auth_user(
+                    dashboard=dashboard,
+                    network_id=network_id,
+                    ssid_number=ssid_number,
+                    email=email,
+                    description=description,
+                    send_password_email=True,
+                )
+
+            processed += 1
+
+        except Exception as exc:
+            print(f"\n[ERROR for {email}] {exc}", file=sys.stderr)
+
+        print("")  # spacing between users
+
+    print(f"\nDone. Total users processed: {processed}\n")
+
+
+if __name__ == "__main__":
+    main()
