@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""
+Create or update a (WiFi-SSID) Meraki 802.1X user.
+
+Behaviour:
+- If user email does NOT exist in the network:
+    -> Create Meraki Auth user, authorize on WiFi-SSID, email password.
+- If user email already EXISTS:
+    -> Generate new password, update existing user, email new password.
+
+API key and Org ID are hardcoded.
+Network name, user email, and description are entered via CLI.
+
+Usage:
+    python "Create meraki Network user for 802.1x wifi access.py"
+"""
+
+import sys
+import string
+import secrets
+import meraki
+
+# --------------------------------------------------------------------
+# HARD-CODED CONFIG – EDIT THESE VALUES
+# --------------------------------------------------------------------
+
+API_KEY = "1234567abcdefghi"
+ORG_ID = "123456"
+DEFAULT_SSID_NAME = "WiFi-SSID"    # SSID to authorize user for
+
+# --------------------------------------------------------------------
+# Helper functions
+# --------------------------------------------------------------------
+
+def generate_password(length: int = 12) -> str:
+    """Generate a random password similar to the Dashboard 'Generate' button."""
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+def get_network_id_from_name(dashboard, org_id: str, network_name: str) -> str:
+    """
+    Return the networkId for a given network name (case-insensitive).
+    Raises RuntimeError if not found or if multiple matches exist.
+    """
+    networks = dashboard.organizations.getOrganizationNetworks(org_id)
+
+    matches = [
+        n for n in networks
+        if n.get("name", "").lower() == network_name.lower()
+    ]
+
+    if len(matches) == 0:
+        raise RuntimeError(
+            f"No network found with name '{network_name}' in org {org_id}"
+        )
+    if len(matches) > 1:
+        raise RuntimeError(
+            f"Multiple networks found with name '{network_name}'. "
+            f"Network names must be unique for this script."
+        )
+
+    return matches[0]["id"]
+
+
+def get_ssid_number(dashboard, network_id: str, ssid_name: str) -> int:
+    """
+    Find the SSID number for a given SSID name in the specified network.
+    Raises RuntimeError if not found.
+    """
+    ssids = dashboard.wireless.getNetworkWirelessSsids(network_id)
+    for ssid in ssids:
+        if ssid.get("name", "").lower() == ssid_name.lower():
+            return ssid["number"]
+    raise RuntimeError(
+        f"SSID '{ssid_name}' not found in network {network_id}"
+    )
+
+
+def find_meraki_auth_user_by_email(dashboard, network_id: str, email: str):
+    """
+    Return the existing Meraki Auth user object for this email in the network,
+    or None if not found.
+
+    NOTE: Meraki SDK does NOT support 'email=' filter here,
+    so we fetch all users and filter client-side.
+    """
+    users = dashboard.networks.getNetworkMerakiAuthUsers(network_id)
+
+    email_l = email.lower()
+    matches = [
+        u for u in users
+        if u.get("email", "").lower() == email_l
+    ]
+
+    if not matches:
+        return None
+
+    # If multiple somehow exist with same email, just take first.
+    return matches[0]
+
+
+def create_meraki_auth_user(
+    dashboard,
+    network_id: str,
+    ssid_number: int,
+    email: str,
+    description: str,
+    send_password_email: bool = True,
+) -> str:
+    """
+    Create a Meraki Auth 802.1X user for the given SSID number.
+    Returns the generated password.
+    """
+    password = generate_password(12)
+
+    authorizations = [
+        {
+            "ssidNumber": ssid_number,
+            # No expiresAt -> Does not expire
+        }
+    ]
+
+    dashboard.networks.createNetworkMerakiAuthUser(
+        network_id,
+        email=email,
+        authorizations=authorizations,
+        name=description,
+        password=password,
+        accountType="802.1X",
+        emailPasswordToUser=send_password_email,
+        isAdmin=False,
+    )
+
+    print("\nMeraki SSID user CREATED.")
+    print("--------------------------------------------------")
+    print(f"  Email       : {email}")
+    print(f"  Description : {description}")
+    print(f"  Password    : {password}")
+    print(f"  Network ID  : {network_id}")
+    print(f"  SSID Number : {ssid_number}")
+    print("--------------------------------------------------\n")
+
+    return password
+
+
+def reset_existing_user_password(
+    dashboard,
+    network_id: str,
+    user: dict,
+    send_password_email: bool = True,
+) -> str:
+    """
+    Reset password for an existing Meraki Auth user and email it.
+    Returns the new password.
+    """
+    password = generate_password(12)
+    user_id = user.get("id")
+
+    if not user_id:
+        raise RuntimeError("Existing Meraki auth user has no 'id' field.")
+
+    dashboard.networks.updateNetworkMerakiAuthUser(
+        network_id,
+        user_id,
+        password=password,
+        emailPasswordToUser=send_password_email,
+        # Not touching authorizations here; only password reset.
+    )
+
+    print("\nExisting Meraki SSID user FOUND – password RESET.")
+    print("--------------------------------------------------")
+    print(f"  Email       : {user.get('email')}")
+    print(f"  Name/Desc   : {user.get('name')}")
+    print(f"  New Password: {password}")
+    print(f"  Network ID  : {network_id}")
+    print("--------------------------------------------------\n")
+
+    return password
+
+
+# --------------------------------------------------------------------
+# Main / CLI interaction
+# --------------------------------------------------------------------
+
+def main() -> None:
+    if not API_KEY or API_KEY == "PUT_YOUR_MERAKI_API_KEY_HERE":
+        print("ERROR: API_KEY is not set. Edit the script and set API_KEY.", file=sys.stderr)
+        sys.exit(1)
+
+    if not ORG_ID or ORG_ID == "123456":
+        print("WARNING: ORG_ID is still the placeholder '123456'. Edit the script and set ORG_ID.\n")
+
+    dashboard = meraki.DashboardAPI(
+        API_KEY,
+        print_console=False,
+        suppress_logging=True,
+    )
+
+    print("Create / Reset Meraki 802.1X SSID WiFi User (WiFi-SSID)")
+    print("--------------------------------------------------")
+
+    network_name = input("Enter Meraki network name (exact as in Dashboard): ").strip()
+    if not network_name:
+        print("ERROR: Network name cannot be empty.", file=sys.stderr)
+        sys.exit(1)
+
+    email = input("Enter user email (username): ").strip()
+    if not email:
+        print("ERROR: Email cannot be empty.", file=sys.stderr)
+        sys.exit(1)
+
+    description = input("Enter description (e.g. 'Firstname Lastname (SSID WiFi)'): ").strip()
+    if not description:
+        description = email  # fallback if blank
+
+    ssid_name = DEFAULT_SSID_NAME
+
+    try:
+        # 1. Resolve networkId from network name
+        network_id = get_network_id_from_name(
+            dashboard,
+            org_id=ORG_ID,
+            network_name=network_name,
+        )
+
+        # 2. Get SSID number for WiFi-SSID
+        ssid_number = get_ssid_number(
+            dashboard,
+            network_id=network_id,
+            ssid_name=ssid_name,
+        )
+
+        # 3. Check if user already exists in this network
+        existing_user = find_meraki_auth_user_by_email(
+            dashboard,
+            network_id=network_id,
+            email=email,
+        )
+
+        if existing_user:
+            # Reset password + email it
+            reset_existing_user_password(
+                dashboard=dashboard,
+                network_id=network_id,
+                user=existing_user,
+                send_password_email=True,
+            )
+        else:
+            # Create new user
+            create_meraki_auth_user(
+                dashboard=dashboard,
+                network_id=network_id,
+                ssid_number=ssid_number,
+                email=email,
+                description=description,
+                send_password_email=True,
+            )
+
+    except Exception as exc:
+        print(f"\nERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
