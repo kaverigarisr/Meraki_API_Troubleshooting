@@ -1,6 +1,6 @@
 import requests
 
-API_KEY = "12345678910111213141516"
+API_KEY = "1234567891011121314fafa1516"
 ORG_ID = "123456"
 
 BASE_URL = "https://api.meraki.com/api/v1"
