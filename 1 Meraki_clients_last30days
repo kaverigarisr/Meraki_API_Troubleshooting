@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""
+Meraki client export for the last 30 days.
+
+Public GitHub-safe version:
+- Organization ID is hard-coded
+- API key is read from environment variable MERAKI_API_KEY
+- Exports to CSV
+- Prints progress to CLI
+- Handles pagination and basic rate limiting
+
+Usage:
+    export MERAKI_API_KEY="your_api_key"
+    python meraki_clients_export.py
+
+Output:
+    meraki_clients_last30days.csv
+"""
+
+import csv
+import datetime as dt
+import os
+import sys
+import time
+from typing import Dict, Iterable, List, Optional
+
+import requests
+
+# ===============================
+# CONFIG
+# ===============================
+
+ORG_ID = "371314"
+BASE_URL = "https://api.meraki.com/api/v1"
+OUTPUT_FILE = "meraki_clients_last30days.csv"
+
+REQUEST_TIMEOUT = 60
+MAX_RETRIES = 6
+PER_PAGE = 1000
+
+FIELDS = [
+    "organizationId",
+    "networkId",
+    "networkName",
+    "clientId",
+    "mac",
+    "ip",
+    "ip6",
+    "ip6Local",
+    "description",
+    "manufacturer",
+    "os",
+    "user",
+    "ssid",
+    "status",
+    "firstSeenUtc",
+    "lastSeenUtc",
+    "recentDeviceSerial",
+    "recentDeviceName",
+    "recentDeviceMac",
+    "recentDeviceConnection",
+    "usageSent",
+    "usageRecv",
+    "vlan",
+    "namedVlan",
+    "pskGroup",
+]
+
+
+def utc_30_days_ago_iso() -> str:
+    return (
+        dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)
+    ).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def epoch_to_utc(value: Optional[int]) -> str:
+    if value in (None, ""):
+        return ""
+    try:
+        return (
+            dt.datetime.fromtimestamp(int(value), tz=dt.timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+    except (TypeError, ValueError, OSError):
+        return ""
+
+
+def build_session(api_key: str) -> requests.Session:
+    session = requests.Session()
+    session.headers.update(
+        {
+            "X-Cisco-Meraki-API-Key": api_key,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "User-Agent": "meraki-client-export-public/1.0",
+        }
+    )
+    return session
+
+
+def meraki_get(
+    session: requests.Session,
+    url: str,
+    params: Optional[Dict] = None,
+) -> requests.Response:
+    for attempt in range(1, MAX_RETRIES + 1):
+        response = session.get(url, params=params, timeout=REQUEST_TIMEOUT)
+
+        if response.status_code == 429:
+            retry_after = int(response.headers.get("Retry-After", "1"))
+            print(f"Rate limited. Sleeping {retry_after}s...", file=sys.stderr)
+            time.sleep(retry_after)
+            continue
+
+        if 500 <= response.status_code < 600 and attempt < MAX_RETRIES:
+            sleep_time = min(2 ** attempt, 30)
+            print(f"Server error {response.status_code}. Retrying in {sleep_time}s...", file=sys.stderr)
+            time.sleep(sleep_time)
+            continue
+
+        response.raise_for_status()
+        return response
+
+    raise RuntimeError(f"GET failed after {MAX_RETRIES} retries: {url}")
+
+
+def paginate(
+    session: requests.Session,
+    url: str,
+    params: Optional[Dict] = None,
+) -> Iterable[Dict]:
+    next_url = url
+    next_params = params
+
+    while next_url:
+        response = meraki_get(session, next_url, params=next_params)
+        data = response.json()
+
+        if isinstance(data, list):
+            for item in data:
+                yield item
+        else:
+            yield data
+
+        links = response.links or {}
+        next_link = links.get("next", {})
+        next_url = next_link.get("url")
+        next_params = None  # next URL already includes pagination parameters
+
+
+def get_networks(session: requests.Session) -> List[Dict]:
+    url = f"{BASE_URL}/organizations/{ORG_ID}/networks"
+    return list(paginate(session, url))
+
+
+def get_clients(session: requests.Session, network_id: str, t0: str) -> Iterable[Dict]:
+    url = f"{BASE_URL}/networks/{network_id}/clients"
+    params = {
+        "t0": t0,
+        "perPage": PER_PAGE,
+        "statuses[]": ["Wired", "Wireless"],
+    }
+    return paginate(session, url, params=params)
+
+
+def flatten_client(network_id: str, network_name: str, client: Dict) -> Dict:
+    usage = client.get("usage") or {}
+
+    return {
+        "organizationId": ORG_ID,
+        "networkId": network_id,
+        "networkName": network_name,
+        "clientId": client.get("id", ""),
+        "mac": client.get("mac", ""),
+        "ip": client.get("ip", ""),
+        "ip6": client.get("ip6", ""),
+        "ip6Local": client.get("ip6Local", ""),
+        "description": client.get("description", ""),
+        "manufacturer": client.get("manufacturer", ""),
+        "os": client.get("os", ""),
+        "user": client.get("user", ""),
+        "ssid": client.get("ssid", ""),
+        "status": client.get("status", ""),
+        "firstSeenUtc": epoch_to_utc(client.get("firstSeen")),
+        "lastSeenUtc": epoch_to_utc(client.get("lastSeen")),
+        "recentDeviceSerial": client.get("recentDeviceSerial", ""),
+        "recentDeviceName": client.get("recentDeviceName", ""),
+        "recentDeviceMac": client.get("recentDeviceMac", ""),
+        "recentDeviceConnection": client.get("recentDeviceConnection", ""),
+        "usageSent": usage.get("sent", ""),
+        "usageRecv": usage.get("recv", ""),
+        "vlan": client.get("vlan", ""),
+        "namedVlan": client.get("namedVlan", ""),
+        "pskGroup": client.get("pskGroup", ""),
+    }
+
+
+def main() -> int:
+    api_key = os.getenv("MERAKI_API_KEY")
+    if not api_key:
+        print("ERROR: MERAKI_API_KEY environment variable is not set.", file=sys.stderr)
+        return 1
+
+    t0 = utc_30_days_ago_iso()
+    session = build_session(api_key)
+
+    try:
+        networks = get_networks(session)
+    except requests.HTTPError as exc:
+        print(f"ERROR: failed to retrieve networks: {exc}", file=sys.stderr)
+        return 1
+
+    if not networks:
+        print("No networks found.", file=sys.stderr)
+        return 0
+
+    total_rows = 0
+
+    with open(OUTPUT_FILE, "w", newline="", encoding="utf-8") as csvfile:
+        writer = csv.DictWriter(csvfile, fieldnames=FIELDS)
+        writer.writeheader()
+
+        for index, network in enumerate(networks, start=1):
+            network_id = network.get("id")
+            network_name = network.get("name", "")
+
+            if not network_id:
+                continue
+
+            print(
+                f"[{index}/{len(networks)}] Processing network: {network_name} ({network_id})",
+                file=sys.stderr,
+            )
+
+            try:
+                for client in get_clients(session, network_id, t0):
+                    row = flatten_client(network_id, network_name, client)
+                    writer.writerow(row)
+                    total_rows += 1
+            except requests.HTTPError as exc:
+                print(
+                    f"WARNING: skipping network {network_name} ({network_id}) due to API error: {exc}",
+                    file=sys.stderr,
+                )
+
+    print(f"Export complete: {OUTPUT_FILE}", file=sys.stderr)
+    print(f"Rows written: {total_rows}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
